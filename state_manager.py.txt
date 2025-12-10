@@ -1,0 +1,61 @@
+# -*- coding: utf-8 -*-
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any, Dict
+
+class StateManager:
+    """
+    负责状态的可靠读写：
+    - 主文件: status.json
+    - 备份: backup_status.json
+    - 原子写入，崩溃不损坏
+    - 按模式(test/live)存储分支
+    """
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.main_file = self.root / "status.json"
+        self.backup_file = self.root / "backup_status.json"
+
+    def _read_json(self, path: Path) -> Dict[str, Any]:
+        try:
+            with open(path, "r") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def _atomic_write(self, path: Path, data: Dict[str, Any]):
+        # 先写临时文件，再替换
+        dirpath = path.parent
+        with tempfile.NamedTemporaryFile("w", dir=dirpath, delete=False) as tf:
+            json.dump(data, tf, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+            tf.flush()
+            os.fsync(tf.fileno())
+            tmpname = tf.name
+        os.replace(tmpname, path)
+
+    def load_state(self, mode: str) -> Dict[str, Any]:
+        # 从主文件读取，结构为 { "test": {...}, "live": {...}, "meta": {...}}
+        data = self._read_json(self.main_file)
+        branch = data.get(mode, {})
+        # 如果主文件没有，尝试备份
+        if not branch:
+            backup = self._read_json(self.backup_file)
+            branch = backup.get(mode, {})
+        return branch
+
+    def save_state(self, mode: str, branch_data: Dict[str, Any]):
+        # 读主文件，更新对应分支，再原子写回；同时写备份
+        data = self._read_json(self.main_file)
+        if not isinstance(data, dict):
+            data = {}
+        data[mode] = branch_data
+        # 可记录meta
+        data.setdefault("meta", {})
+        data["meta"]["last_write_mode"] = mode
+        self._atomic_write(self.main_file, data)
+        try:
+            self._atomic_write(self.backup_file, data)
+        except Exception:
+            pass

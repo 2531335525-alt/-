@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+import argparse
+import os
+import sys
+import time
+import signal
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RUN_DIR = ROOT / ".run"
+RUN_DIR.mkdir(exist_ok=True)
+
+STRATEGY_PIDS = {
+    "test": RUN_DIR / "strategy_test.pid",
+    "live": RUN_DIR / "strategy_live.pid",
+}
+GUARDIAN_PIDS = {
+    "test": RUN_DIR / "guardian_test.pid",
+    "live": RUN_DIR / "guardian_live.pid",
+}
+
+STOP = False
+
+def handle_sigterm(signum, frame):
+    global STOP
+    STOP = True
+
+signal.signal(signal.SIGTERM, handle_sigterm)
+signal.signal(signal.SIGINT, handle_sigterm)
+
+def write_pid(mode: str, pid: int):
+    STRATEGY_PIDS[mode].write_text(str(pid))
+
+def remove_pid(mode: str):
+    try:
+        STRATEGY_PIDS[mode].unlink(missing_ok=True)
+    except Exception:
+        pass
+
+def spawn_strategy(mode: str):
+    # Start strategy_main with --resume to trigger calibration
+    cmd = [sys.executable, "-u", str(ROOT / "strategy_main.py"), f"--mode={mode}", "--resume"]
+    out = open(ROOT / "strategy.log", "ab")
+    err = out
+    # Own process group
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(ROOT),
+        stdout=out,
+        stderr=err,
+        preexec_fn=os.setsid,
+        env=os.environ.copy(),
+    )
+    write_pid(mode, proc.pid)
+    print(f"[guardian] 启动策略: pid={proc.pid}, mode={mode}", flush=True)
+    return proc
+
+def ensure_guardian_pid(mode: str):
+    GUARDIAN_PIDS[mode].write_text(str(os.getpid()))
+
+def kill_pgrp(pid: int):
+    try:
+        os.killpg(pid, signal.SIGTERM)
+        time.sleep(0.7)
+        os.killpg(pid, signal.SIGKILL)
+    except Exception:
+        pass
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", required=True, choices=["test", "live"])
+    parser.add_argument("--restart-delay", type=int, default=7)
+    args = parser.parse_args()
+
+    ensure_guardian_pid(args.mode)
+
+    while not STOP:
+        proc = spawn_strategy(args.mode)
+        # Wait strategy
+        while True:
+            if STOP:
+                try:
+                    kill_pgrp(proc.pid)
+                except Exception:
+                    pass
+                remove_pid(args.mode)
+                return
+            ret = proc.poll()
+            if ret is not None:
+                print(f"[guardian] 检测到进程退出(ret={ret})，将在 {args.restart_delay}s 后重启...", flush=True)
+                remove_pid(args.mode)
+                time.sleep(args.restart_delay)
+                break
+            time.sleep(1.0)
+
+if __name__ == "__main__":
+    main()

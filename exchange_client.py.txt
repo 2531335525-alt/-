@@ -1,0 +1,39 @@
+# -*- coding: utf-8 -*-
+import os
+import time
+from typing import Dict, Any
+
+class ExchangeClient:
+    """
+    统一封装交易所接口。此处提供最小实现。
+    - fetch_balances(): 返回 { "USDT": 123.45, ... }
+    - fetch_positions(): 返回 { "BTC/USDT": {"amount": 0.01, "entry_price": 40000.0}, ... }
+    - ensure_stop_orders(): 校准时确认止损挂单（此处为占位实现）
+    如需接入真实交易所，请在此文件接入你当前使用的 client/ccxt。
+    """
+    def __init__(self, mode: str):
+        self.mode = mode  # "test" 或 "live"
+        # 可在此读取 API KEY/SECRET 或测试网开关
+        self.api_key = os.getenv("API_KEY")
+        self.api_secret = os.getenv("API_SECRET")
+        self.testnet = (mode == "test")
+
+    def fetch_balances(self) -> Dict[str, float]:
+        # TODO: 替换为真实交易所调用
+        # 返回资金快照
+        return {}
+
+    def fetch_positions(self) -> Dict[str, Dict[str, Any]]:
+        # TODO: 替换为真实交易所调用
+        # 返回持仓快照
+        # 示例:
+        # return {
+        #   "BTC/USDT": {"amount": 0.01, "entry_price": 40000.0},
+        # }
+        return {}
+
+    def ensure_stop_orders(self, positions: Dict[str, Dict[str, Any]], risk_cfg: Dict[str, Any]):
+        # TODO: 替换为真实交易所调用
+        # 根据 positions 中 fixed_stop_price / trailing_stop_price 确认/重挂止损单
+        # 这里先打印日志作为占位
+        return

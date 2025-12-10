@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+import ccxt
+import time
+import json
+import os
+import hashlib
+import sys
+import signal
+import argparse
+from datetime import datetime, timezone, timedelta
+from candidates import update_candidates
+from entry import check_entry
+from risk import check_positions
+
+# ========= 基础配置 =========
+SIM_MODE = True                    # True=模拟, False=实盘
+SIM_BALANCE_INIT = 10000.0         # 初始模拟资金(USDT)
+POSITION_SIZE_PCT = 0.2            # 单次开仓占可用资金比例
+
+SCAN_INTERVAL = 700                # 候选池扫描间隔秒
+CHECK_INTERVAL = 60                # 心跳/风控检查间隔秒
+MAX_POSITIONS = 3                  # 最大同时持仓数量
+
+STATUS_PATH = "status.json"
+LOG_FILE = "strategy.log"
+TRADE_LOG_FILE = "trades.csv"
+EQUITY_FILE = "equity.csv"
+BACKUP_STATUS_PATH = "backup_status.json"
+
+PARAM_VERSION = "v0.1"
+
+# ========= 防卡死机制 =========
+WATCHDOG_LIMIT = 300
+last_alive_ts = time.time()
+
+STOP = False  # 信号停止标志
+
+# ========= JSON 序列化 =========
+class DateTimeEncoder(json.JSONEncoder):
+    def default(self, obj):
+        if isinstance(obj, datetime):
+            return obj.isoformat()
+        return super().default(obj)
+
+# ========= 交易所 =========
+exchange = ccxt.binance({
+    'enableRateLimit': True,
+    'options': {'defaultType': 'spot'},
+    'timeout': 15000
+})
+
+# ========= 运行态 =========
+positions = {}
+cooldowns = {}
+last_scan = datetime.now(timezone.utc)
+heartbeat_counter = 0
+sim_balance_free = SIM_BALANCE_INIT
+sim_balance_invested = 0.0
+last_candidates = []
+
+# ========= 恢复状态 =========
+def restore_local_state():
+    if os.path.exists(BACKUP_STATUS_PATH):
+        try:
+            with open(BACKUP_STATUS_PATH, "r", encoding="utf-8") as f:
+                backup = json.load(f)
+            for pos in backup.get("positions", []):
+                positions[pos["symbol"]] = {
+                    "entry_price": pos["entry_price"],
+                    "highest_price": pos.get("highest_price"),
+                    "amount": float(pos.get("amount", 0.0)),
+                    "entry_time": pos["entry_time"],
+                    "stop_loss": pos.get("stop_loss"),
+                    "stoploss_trail": pos.get("stoploss_trail", []),
+                    "invested_usdt": pos.get("entry_price", 0) * pos.get("amount", 0)
+                }
+            cooldowns.update({
+                s: datetime.fromisoformat(t) if isinstance(t, str) else t
+                for s, t in backup.get("cooldowns", {}).items()
+            })
+            print("[恢复] 成功载入持仓与冷却期状态。")
+        except Exception as e:
+            print(f"[恢复失败] {e}")
+
+# ========= 工具函数 =========
+def _now_utc_str():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+def _iso_now():
+    return datetime.now(timezone.utc).isoformat()
+
+def rotate_log(path, max_bytes=5_000_000, backups=3):
+    try:
+        if os.path.exists(path) and os.path.getsize(path) >= max_bytes:
+            for i in range(backups, 0, -1):
+                src = f"{path}.{i}" if i > 1 else path
+                dst = f"{path}.{i+1}"
+                if os.path.exists(src):
+                    if i == backups:
+                        os.remove(src)
+                    else:
+                        os.replace(src, dst)
+            open(path, "w").close()
+    except Exception:
+        pass
+
+def log(msg):
+    """统一日志输出 + 文件记录"""
+    line = f"[{_now_utc_str()}] {msg}"
+    print(line)
+    try:
+        rotate_log(LOG_FILE)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+def ensure_csv_header(path, header_line):
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(header_line + "\n")
+
+def record_trade(action, symbol, price, amount, pnl_usdt=None, reason=None):
+    ensure_csv_header(TRADE_LOG_FILE, "time,action,symbol,price,amount,pnl_usdt,reason")
+    ts = _now_utc_str()
+    pnl_str = "" if pnl_usdt is None else f"{pnl_usdt:.6f}"
+    reason = reason or ""
+    with open(TRADE_LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(f"{ts},{action},{symbol},{price:.8f},{amount:.8f},{pnl_str},{reason}\n")
+
+def record_equity(balance):
+    ensure_csv_header(EQUITY_FILE, "time,sim_total,sim_free,floating_pnl")
+    with open(EQUITY_FILE, "a", encoding="utf-8") as f:
+        f.write(f"{_now_utc_str()},{balance['sim_total']:.6f},{balance['sim_free']:.6f},{balance['floating_pnl']:.6f}\n")
+
+def _seconds_until(dt):
+    return max(0, int((dt - datetime.now(timezone.utc)).total_seconds()))
+
+def _fetch_last_price(symbol):
+    for i in range(3):
+        try:
+            t = exchange.fetch_ticker(symbol)
+            return float(t["last"])
+        except Exception as e:
+            log(f"[网络异常] 获取报价失败 {symbol}, 重试 {i+1}/3: {e}")
+            time.sleep(2)
+    raise RuntimeError(f"获取报价失败 {symbol}")
+
+# ========= 信号处理 =========
+def signal_handler(signum, frame):
+    global STOP
+    STOP = True
+signal.signal(signal.SIGTERM, signal_handler)
+signal.signal(signal.SIGINT, signal_handler)
+
+# ========= 账户数据 =========
+def collect_positions_live_and_track_high(silent=True):
+    live = {}
+    for s, p in positions.items():
+        try:
+            cp = _fetch_last_price(s)
+            entry = float(p["entry_price"])
+            amt = float(p.get("amount", 0.0))
+            pnl_usdt = (cp - entry) * amt
+            pnl_pct = pnl_usdt / (entry * amt) if amt else 0.0
+            prev_high = p.get("highest_price", entry)
+            if cp > prev_high:
+                p["highest_price"] = cp
+                if not silent:
+                    log(f"[轨迹] {s} 创新高 {cp:.6f}")
+            live[s] = {"current_price": cp, "pnl_usdt": pnl_usdt, "pnl_pct": pnl_pct}
+        except Exception as e:
+            live[s] = {"error": str(e)}
+    return live
+
+def compute_sim_balance(live_positions):
+    floating_pnl = sum(v.get("pnl_usdt", 0.0) for v in live_positions.values())
+    total_balance = sim_balance_free + sim_balance_invested + floating_pnl
+    return {
+        "sim_total": total_balance,
+        "sim_free": sim_balance_free,
+        "floating_pnl": floating_pnl,
+        "floating_pct": floating_pnl / SIM_BALANCE_INIT if SIM_BALANCE_INIT else 0.0,
+    }
+
+# ========= 状态写入 =========
+def write_status(candidates=None, last_error=None, live_positions=None, balance=None, cfg_meta=None):
+    data = {
+        "utc_now": _iso_now(),
+        "last_scan": last_scan.isoformat() if last_scan else None,
+        "next_scan_in_sec": _seconds_until(last_scan + timedelta(seconds=SCAN_INTERVAL)),
+        "positions": [
+            {
+                "symbol": s,
+                "entry_price": p["entry_price"],
+                "highest_price": p.get("highest_price"),
+                "amount": p.get("amount"),
+                "entry_time": p["entry_time"],
+                "stop_loss": p.get("stop_loss"),
+                "stoploss_trail": p.get("stoploss_trail", []),
+                "current_price": (live_positions or {}).get(s, {}).get("current_price"),
+                "pnl_usdt": (live_positions or {}).get(s, {}).get("pnl_usdt"),
+                "pnl_pct": (live_positions or {}).get(s, {}).get("pnl_pct"),
+            } for s, p in positions.items()
+        ],
+        "cooldowns": {s: (t.isoformat() if isinstance(t, datetime) else t) for s, t in cooldowns.items()},
+        "candidates": candidates or [],
+        "running": True,
+        "heartbeat_counter": heartbeat_counter,
+        "last_error": last_error,
+        "account": balance,
+        "sim_mode": SIM_MODE,
+        "param_version": (cfg_meta or {}).get("param_version"),
+        "config_hash": (cfg_meta or {}).get("config_hash"),
+        "check_interval_sec": CHECK_INTERVAL
+    }
+    tmp = STATUS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, cls=DateTimeEncoder)
+    os.replace(tmp, STATUS_PATH)
+    with open(BACKUP_STATUS_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, cls=DateTimeEncoder)
+
+# ========= 下单 =========
+def place_order(symbol, price):
+    global sim_balance_free, sim_balance_invested
+    if SIM_MODE:
+        invest_usdt = sim_balance_free * POSITION_SIZE_PCT
+        if invest_usdt <= 0:
+            log(f"[模拟买入失败] 资金不足 {symbol}")
+            return
+        amount = invest_usdt / price
+        sim_balance_free -= invest_usdt
+        sim_balance_invested += invest_usdt
+        positions[symbol] = {
+            "entry_price": price,
+            "highest_price": price,
+            "amount": amount,
+            "entry_time": _iso_now(),
+            "invested_usdt": invest_usdt,
+            "stoploss_trail": [],
+        }
+        log(f"[模拟买入] {symbol} @ {price:.6f}, {invest_usdt:.2f}USDT, 数量 {amount:.6f}")
+        record_trade("BUY", symbol, price, amount, None, "entry")
+    else:
+        log(f"[实盘买入] {symbol} (待实现)")
+
+# ========= 启动参数与校准 =========
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--mode", choices=["test", "live"])
+    p.add_argument("--resume", action="store_true")
+    return p.parse_args()
+
+def calibrate_state():
+    """
+    启动校准：从交易所取余额和持仓，对比本地状态，必要时修正止损。
+    """
+    # TODO: 实盘时替换成交易所 API 获取实时持仓/余额
+    restore_local_state()
+    log("[校准] 当前模式: %s" % ("SIM" if SIM_MODE else "LIVE"))
+    # 在此可对 positions 中止损做重算风险控制
+
+# ========= 主循环 =========
+def main():
+    args = parse_args()
+    if args.resume:
+        calibrate_state()
+    else:
+        restore_local_state()
+
+    cfg_meta = {
+        "param_version": PARAM_VERSION,
+        "config_hash": hashlib.sha256(str(PARAM_VERSION).encode()).hexdigest()[:12]
+    }
+    log(f"[启动] 参数版本={cfg_meta['param_version']} 配置哈希={cfg_meta['config_hash']}")
+    global heartbeat_counter, last_scan, STOP
+
+    while not STOP:
+        now = datetime.now(timezone.utc)
+        last_error = None
+        try:
+            # 扫描候选池
+            if (now - last_scan).seconds >= SCAN_INTERVAL:
+                log("扫描候选池中...")
+                scanned = update_candidates(exchange)
+                log(f"[扫描结果] 候选池: {scanned}")
+                last_candidates[:] = scanned
+                for symbol in scanned:
+                    if len(positions) >= MAX_POSITIONS:
+                        break
+                    try:
+                        result, reason = check_entry(exchange, symbol, cooldowns)
+                        log(f"[入场检测] {symbol}: {reason}")
+                        if result:
+                            price = _fetch_last_price(symbol)
+                            place_order(symbol, price)
+                            log(f"[入场成功] {symbol} 开仓价={price:.6f}, 原因={reason}")
+                    except Exception as e:
+                        log(f"[候选处理错误] {symbol} {e}")
+                last_scan = now
+            # 风控检查
+            check_positions(exchange, positions, cooldowns)
+        except Exception as e:
+            last_error = f"{type(e).__name__}: {e}"
+            log(f"[错误] {last_error}")
+
+        heartbeat_counter += 1
+        last_alive_ts = time.time()
+        live_positions = collect_positions_live_and_track_high(True)
+        balance = compute_sim_balance(live_positions)
+        log(f"[心跳#{heartbeat_counter}] 持仓={len(positions)} 总={balance['sim_total']:.2f} 可用={balance['sim_free']:.2f} 浮盈={balance['floating_pnl']:+.2f}")
+
+        write_status(last_candidates, last_error, live_positions, balance, cfg_meta)
+        record_equity(balance)
+
+        if time.time() - last_alive_ts > WATCHDOG_LIMIT:
+            log(f"[看门狗] 超过{WATCHDOG_LIMIT}s无心跳响应，自动重启策略...")
+            os.execv(sys.executable, ["python"] + sys.argv)
+
+        time.sleep(CHECK_INTERVAL)
+
+if __name__ == "__main__":
+    main()

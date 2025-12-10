@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+import argparse
+import curses
+import json
+import time
+from pathlib import Path
+from datetime import datetime
+
+ROOT = Path(__file__).resolve().parent
+STATUS_FILE = ROOT / "status.json"
+
+def load_state(mode: str):
+    try:
+        data = json.loads(STATUS_FILE.read_text())
+        return data.get(mode, {}), data.get("meta", {})
+    except Exception:
+        return {}, {}
+
+def format_state(state: dict) -> list[str]:
+    lines = []
+    lines.append(f"mode: {state.get('mode')}")
+    lines.append(f"last_sync_iso: {state.get('last_sync_iso')}")
+    balances = state.get("balances", {})
+    lines.append("balances:")
+    if balances:
+        for k, v in balances.items():
+            lines.append(f"  - {k}: {v}")
+    else:
+        lines.append("  - (empty)")
+    lines.append("positions:")
+    pos = state.get("positions", {})
+    if pos:
+        for sym, p in pos.items():
+            lines.append(f"  - {sym}: amt={p.get('amount')} entry={p.get('entry_price')} high={p.get('highest_price')} fsl={p.get('fixed_stop_price')} tsl={p.get('trailing_stop_price')}")
+    else:
+        lines.append("  - (none)")
+    risk = state.get("risk", {})
+    lines.append(f"risk: fixed_sl_pct={risk.get('fixed_sl_pct')} trail_pct={risk.get('trail_pct')}")
+    lines.append(f"note: {state.get('note','')}")
+    return lines
+
+def run_curses(stdscr, mode: str, refresh_sec: float):
+    curses.curs_set(0)
+    stdscr.nodelay(True)
+    while True:
+        state, meta = load_state(mode)
+        stdscr.erase()
+        title = f"仪表台 - {mode} - {datetime.now().strftime('%H:%M:%S')}"
+        stdscr.addstr(0, 0, title[:curses.COLS - 1])
+        lines = format_state(state)
+        for i, line in enumerate(lines, start=2):
+            if i >= curses.LINES:
+                break
+            stdscr.addstr(i, 0, line[:curses.COLS - 1])
+        stdscr.refresh()
+        for _ in range(int(refresh_sec * 10)):
+            ch = stdscr.getch()
+            if ch in (ord('q'), ord('Q')):
+                return
+            time.sleep(0.1)
+
+def run_plain(mode: str, refresh_sec: float):
+    print("(提示) curses 不可用，以纯文本模式显示。按 Ctrl+C 退出。")
+    while True:
+        state, _ = load_state(mode)
+        print("\n" + "=" * 60)
+        print("\n".join(format_state(state)))
+        time.sleep(refresh_sec)
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--mode", required=True, choices=["test", "live"])
+    p.add_argument("--refresh", type=float, default=2.0)
+    return p.parse_args()
+
+def main():
+    args = parse_args()
+    try:
+        curses.wrapper(run_curses, args.mode, args.refresh)
+    except Exception:
+        run_plain(args.mode, args.refresh)
+
+if __name__ == "__main__":
+    main()

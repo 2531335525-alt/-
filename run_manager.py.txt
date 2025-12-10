@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+import os
+import sys
+import time
+import json
+import shlex
+import signal
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+RUN_DIR = ROOT / ".run"
+RUN_DIR.mkdir(exist_ok=True)
+
+STRATEGY_PIDS = {
+    "test": RUN_DIR / "strategy_test.pid",
+    "live": RUN_DIR / "strategy_live.pid",
+}
+GUARDIAN_PIDS = {
+    "test": RUN_DIR / "guardian_test.pid",
+    "live": RUN_DIR / "guardian_live.pid",
+}
+
+DASH_SESSIONS = {
+    "test": "dash-test",
+    "live": "dash-live",
+}
+
+def read_pid(pid_path: Path) -> int | None:
+    try:
+        pid = int(pid_path.read_text().strip())
+        # Verify process exists
+        os.kill(pid, 0)
+        return pid
+    except Exception:
+        return None
+
+def kill_pid_file(pid_path: Path, name: str):
+    pid = read_pid(pid_path)
+    if pid is None:
+        return
+    try:
+        # Kill process group
+        os.killpg(pid, signal.SIGTERM)
+        time.sleep(0.7)
+        os.killpg(pid, signal.SIGKILL)
+    except Exception:
+        pass
+    try:
+        pid_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    print(f"[OK] 已停止 {name} (pid={pid})")
+
+def has_tmux() -> bool:
+    try:
+        subprocess.run(["tmux", "-V"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        return True
+    except Exception:
+        return False
+
+def has_screen() -> bool:
+    try:
+        subprocess.run(["screen", "-v"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        return True
+    except Exception:
+        return False
+
+def start_dashboard(mode: str):
+    sess = DASH_SESSIONS[mode]
+    cmd = f"python3 -u dashboard.py --mode {mode}"
+    if has_tmux():
+        # Create tmux session detached and run dashboard
+        # If exists, just re-run inside or do nothing
+        res = subprocess.run(["tmux", "has-session", "-t", sess], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode != 0:
+            subprocess.run(["tmux", "new-session", "-d", "-s", sess, cmd], cwd=str(ROOT))
+        print(f"[OK] 仪表台(tmux会话)已启动: {sess}")
+    elif has_screen():
+        # Start screen session
+        subprocess.run(["screen", "-dmS", sess, "bash", "-lc", cmd], cwd=str(ROOT))
+        print(f"[OK] 仪表台(screen会话)已启动: {sess}")
+    else:
+        print("[WARN] 未检测到 tmux/screen，仪表台将不会在独立终端启动。可手动运行: " + cmd)
+
+def stop_dashboard(mode: str):
+    sess = DASH_SESSIONS[mode]
+    if has_tmux():
+        subprocess.run(["tmux", "kill-session", "-t", sess], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif has_screen():
+        subprocess.run(["screen", "-S", sess, "-X", "quit"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def start_guardian(mode: str):
+    guardian = ROOT / "tools" / "guardian.py"
+    if not guardian.exists():
+        print("[ERR] 缺少 tools/guardian.py")
+        sys.exit(1)
+    env = os.environ.copy()
+    cmd = [sys.executable, "-u", str(guardian), f"--mode={mode}"]
+    # Daemonize guardian (own process group)
+    with open(RUN_DIR / f"guardian_{mode}.out", "ab") as out, open(RUN_DIR / f"guardian_{mode}.err", "ab") as err:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(ROOT),
+            stdout=out,
+            stderr=err,
+            preexec_fn=os.setsid,
+        )
+        # Write guardian pid
+        GUARDIAN_PIDS[mode].write_text(str(proc.pid))
+    print(f"[OK] 守护进程已启动 (mode={mode}, pid={proc.pid})")
+
+def is_running(mode: str) -> bool:
+    g = read_pid(GUARDIAN_PIDS[mode])
+    s = read_pid(STRATEGY_PIDS[mode])
+    return bool(g or s)
+
+def print_menu():
+    # Detect running states
+    t_state = "运行中" if is_running("test") else "未运行"
+    l_state = "运行中" if is_running("live") else "未运行"
+    print("\n=== 策略运行管理器 ===")
+    print(f"1. 启动 测试模式 ({t_state})")
+    print(f"2. 启动 实盘模式 ({l_state})")
+    print("3. 停止 所有进程（测试+实盘）")
+    print("4. 仅打开 仪表台 (attach)")
+    print("5. 退出")
+
+def confirm(mode: str) -> bool:
+    zh = "测试" if mode == "test" else "实盘"
+    ans = input(f"确定以[{zh}]模式启动？(Y/N): ").strip().lower()
+    return ans == "y"
+
+def attach_dashboard(mode: str):
+    sess = DASH_SESSIONS[mode]
+    if has_tmux():
+        os.execvp("tmux", ["tmux", "attach", "-t", sess])
+    elif has_screen():
+        os.execvp("screen", ["screen", "-r", sess])
+    else:
+        print("[WARN] 未检测到 tmux/screen。可手动运行: python3 dashboard.py --mode " + mode)
+
+def main():
+    while True:
+        print_menu()
+        choice = input("请选择: ").strip()
+        if choice == "1":
+            mode = "test"
+            if not confirm(mode):
+                continue
+            if not is_running(mode):
+                start_guardian(mode)
+                start_dashboard(mode)
+            print("[测试]策略运行中...")
+        elif choice == "2":
+            mode = "live"
+            if not confirm(mode):
+                continue
+            if not is_running(mode):
+                start_guardian(mode)
+                start_dashboard(mode)
+            print("[实盘]策略运行中...")
+        elif choice == "3":
+            # Stop all
+            for mode in ("test", "live"):
+                kill_pid_file(GUARDIAN_PIDS[mode], f"守护进程({mode})")
+                kill_pid_file(STRATEGY_PIDS[mode], f"策略进程({mode})")
+                stop_dashboard(mode)
+            print("[OK] 已尝试停止所有相关进程（状态文件未删除）")
+        elif choice == "4":
+            m = input("选择 attach 仪表台模式 (test/live): ").strip().lower()
+            if m in ("test", "live"):
+                attach_dashboard(m)
+            else:
+                print("无效模式")
+        elif choice == "5":
+            break
+        else:
+            print("无效选择")
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,85 @@
+from datetime import datetime, timezone, timedelta
+from utils import atr, dynamic_trailing_pct
+
+# 风控参数
+INITIAL_STOP_LOSS = 0.06    # 初始止损 6%
+TRAILING_START = 0.03       # 浮盈 >= 3% 开始移动止损
+COOLDOWN_MINUTES = 30       # 触发平仓后的冷却时间（分钟）
+
+def check_positions(exchange, positions, cooldowns):
+    """
+    监控持仓的止损/追踪止损并平仓。
+    为避免循环引用，这里在函数内懒加载 strategy_main。
+    """
+    # 懒加载，避免 circular import
+    import strategy_main as sm
+    log = sm.log
+    record_trade = sm.record_trade
+
+    for symbol, pos in list(positions.items()):
+        # 获取行情
+        try:
+            ticker_info = exchange.fetch_ticker(symbol)
+            current_price = float(ticker_info.get('last') or ticker_info.get('close') or 0.0)
+        except Exception as e:
+            log(f"[风控行情异常] {symbol} {type(e).__name__}: {e}")
+            continue
+
+        if not current_price:
+            log(f"[风控行情异常] {symbol} 无有效报价，跳过")
+            continue
+
+        entry_price = float(pos['entry_price'])
+        amount = float(pos.get('amount', 0.0))
+        if amount <= 0:
+            log(f"[风控警告] {symbol} 持仓数量为0，跳过")
+            continue
+
+        invested_usdt = float(pos.get('invested_usdt', entry_price * amount))
+        profit_pct = (current_price - entry_price) / entry_price
+
+        # 计算 ATR 百分比，失败时降级为 0
+        try:
+            atr_pct = float(atr(exchange, symbol) or 0.0)
+        except Exception as e:
+            log(f"[ATR异常] {symbol} {type(e).__name__}: {e}")
+            atr_pct = 0.0
+
+        # 刷新最高价
+        if current_price > float(pos.get('highest_price', entry_price)):
+            pos['highest_price'] = current_price
+
+        # 初始止损
+        if current_price < entry_price * (1 - INITIAL_STOP_LOSS):
+            pnl_usdt = (current_price - entry_price) * amount
+            log(f"[平仓] {symbol} 触发止损 @ {current_price:.6f}, 盈亏={pnl_usdt:+.2f}USDT")
+            record_trade("SELL", symbol, current_price, amount, pnl_usdt, "StopLoss")
+
+            # 更新模拟资金
+            sm.sim_balance_free += amount * current_price
+            sm.sim_balance_invested -= invested_usdt
+
+            # 设置冷却并移除持仓
+            cooldowns[symbol] = datetime.now(timezone.utc) + timedelta(minutes=COOLDOWN_MINUTES)
+            del positions[symbol]
+            continue
+
+        # 追踪止损
+        if profit_pct >= TRAILING_START:
+            highest = float(pos.get('highest_price', entry_price))
+            trailing_pct = dynamic_trailing_pct(profit_pct, atr_pct)
+            stop_price = highest * (1 - trailing_pct)
+
+            # 测试阶段：记录每次追踪止损调整
+            log(f"[移动止损调整] {symbol}: trail={trailing_pct:.3f}, stop={stop_price:.6f}")
+
+            if current_price <= stop_price:
+                pnl_usdt = (current_price - entry_price) * amount
+                log(f"[平仓] {symbol} 触发移动止损 @ {current_price:.6f}, 盈亏={pnl_usdt:+.2f}USDT")
+                record_trade("SELL", symbol, current_price, amount, pnl_usdt, "TrailingStop")
+
+                sm.sim_balance_free += amount * current_price
+                sm.sim_balance_invested -= invested_usdt
+
+                cooldowns[symbol] = datetime.now(timezone.utc) + timedelta(minutes=COOLDOWN_MINUTES)
+                del positions[symbol]
